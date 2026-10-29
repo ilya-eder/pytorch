@@ -4242,7 +4242,7 @@ class TestCase(expecttest.TestCase):
 
     # checker to early terminate test suite if unrecoverable failure occurs.
     def _should_stop_test_suite(self):
-        if torch.cuda.is_initialized():
+        if torch.cuda.is_initialized() or torch.xpu.is_initialized():
             # CUDA device side error will cause subsequence test cases to fail.
             # stop entire test suite if catches RuntimeError during torch.cuda.synchronize().
             try:
@@ -4251,9 +4251,18 @@ class TestCase(expecttest.TestCase):
                 print("TEST SUITE EARLY TERMINATION due to torch.cuda.synchronize() failure", file=sys.stderr)
                 print(str(rte), file=sys.stderr)
                 return True
-            return False
-        else:
-            return False
+
+        if torch.xpu.is_initialized():
+            # XPU device side error will cause subsequence test cases to fail.
+            # stop entire test suite if catches RuntimeError during torch.xpu.synchronize().
+            try:
+                torch.xpu.synchronize()
+            except RuntimeError as rte:
+                print("TEST SUITE EARLY TERMINATION due to torch.xpu.synchronize() failure", file=sys.stderr)
+                print(str(rte), file=sys.stderr)
+                return True
+
+        return False
 
     @property
     def precision(self) -> float:
