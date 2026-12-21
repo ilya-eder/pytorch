@@ -10456,8 +10456,6 @@ class HostScalar(ExternKernel):
     GPU kernels as a scalar argument.
     """
 
-    inputs: Sequence[IRNode]
-
     def __init__(
         self,
         dtype: torch.dtype,
