@@ -11608,6 +11608,13 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    @parametrize("m,k,n", [(2, 4096, 16), (4, 4096, 4096), (3, 2048, 32000)])
+    def test_gemv_t2d_rows(self, device, m, k, n):
+        a, b, bias = (torch.randint(-2, 3, size, dtype=torch.float32) for size in ((m, k), (k, n), (n,)))
+        x, y = a.to(device), b.to(device)
+        self.assertEqual(torch.mm(x, y).cpu(), a @ b)
+        self.assertEqual(torch.addmm(bias.to(device), x, y).cpu(), torch.addmm(bias, a, b))
+
     def test__int_mm(self):
         torch.manual_seed(0)
 
