@@ -1183,7 +1183,7 @@ class TestDTensorDebugMode(TestCase):
     # Being conservative, test peak memory is 25MB?
     @requires_gpu_with_enough_memory(2**26)
     def test_tensor_hash_redistribute(self):
-        # test that only the wait of a collective is hashed
+        # test that the collective itself is not hashed, only its wait (and the wrapper that waits)
         mesh = DeviceMesh(device_type, list(range(self.world_size)))
 
         local_tensor = torch.ones(2**18, device=device_type)
@@ -1203,6 +1203,9 @@ class TestDTensorDebugMode(TestCase):
         expected_hash = float(local_tensor.numel() * self.world_size)
         self.assertEqual(op_logs(funcol.all_gather_into_tensor.default), [{}])
         self.assertEqual(op_logs(funcol.wait_tensor.default), [{"hash": expected_hash}])
+        self.assertEqual(
+            op_logs(funcol._wrap_tensor_autograd.default), [{"hash": expected_hash}]
+        )
 
     @unittest.skipIf(not HAS_GPU, "requires GPU")
     @unittest.skipIf(not has_triton_package(), "requires triton")
@@ -1414,7 +1417,8 @@ class TestDebugModeFunctionalCollectives(TestCase):
 
     def setUp(self):
         super().setUp()
-        # Reductions apply to the data, so logged hashes distinguish pre- from post-reduction values
+        # Reductions apply to the data (FakeProcessGroup writes results when the collective is issued,
+        # so the tests check whether a row has a hash, not its value)
         opts = FakeProcessGroup.Options()
         opts.simulate_uniform_ranks = True
         dist.init_process_group(
@@ -1451,13 +1455,13 @@ class TestDebugModeFunctionalCollectives(TestCase):
     aten::mul.Tensor(t: f32[8], 2)  ->  t: f32[8]  # {'input_hash': ((28.0, None), {}), 'hash': 56.0}""",
         )
 
-    def test_implicit_wait_hashed(self):
+    def test_wrap_tensor_autograd_hashed(self):
         x = torch.arange(1, 5, dtype=torch.float32)
 
         with DebugMode() as dm, DebugMode.log_tensor_hashes():
-            out = _functional_collectives.all_reduce(x, "sum", dist.group.WORLD)
-            out * 2
+            _functional_collectives.all_reduce(x, "sum", dist.group.WORLD)
 
+        # the AsyncCollectiveTensor is hashed (and waited on) without an explicit wait_tensor
         self.assertEqual(self._functional_op_logs(dm), [{}, {"hash": 20.0}])
 
     @parametrize("hash_inputs", [False, True])

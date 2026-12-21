@@ -751,6 +751,9 @@ class DebugMode(TorchDispatchMode):
         outputs are skipped, since they are in flight until the wait. All inputs are skipped, which also
         drops the send-side inputs that are already final, to keep a single rule: the rest are in flight
         (wait inputs) or uninitialized (out/recv buffers).
+
+        Note: logs saved before this change contain hashes for the skipped functional collective rows, so
+        they cannot be compared with newer logs in check_hash_mismatches.
         """
 
         def hash_fn_option(hash_type):
@@ -929,6 +932,8 @@ class DebugMode(TorchDispatchMode):
         (or .post_hashes & .pre_hashes for triton kernels).
 
         note: skips checking log pairs where hashes aren't present, but will raise if present in one & not the other.
+        This means logs saved before functional collectives stopped being hashed (see log_tensor_hashes) cannot be
+        compared with newer logs.
 
         Args:
             logs1: logs from the first DebugMode run (from debug_mode.logs)
