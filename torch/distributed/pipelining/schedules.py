@@ -2255,7 +2255,6 @@ def _add_wait_send_budget(
     send_types = {SEND_F: (1, RECV_F), SEND_B: (-1, RECV_B)}
     wait_types = {WAIT_SEND_F: SEND_F, WAIT_SEND_B: SEND_B}
     node_actions: dict[tuple[int, int], _Action] = {}
-    action_nodes: dict[tuple[int, int], tuple[int, int]] = {}
     rank_nodes: dict[int, list[tuple[int, int]]] = {}
 
     # Waits are movable constraints, so they are not fixed-action nodes.
@@ -2264,10 +2263,9 @@ def _add_wait_send_budget(
         for action_index, action in enumerate(comm_actions[rank]):
             if action.computation_type in wait_types:
                 continue
-            node = (rank, len(rank_nodes[rank]))
+            node = (rank, action_index)
             rank_nodes[rank].append(node)
             node_actions[node] = action
-            action_nodes[(rank, action_index)] = node
 
     send_nodes: dict[_SendKey, tuple[int, int]] = {}
     recv_nodes: dict[tuple[int, _ComputationType, int, int], tuple[int, int]] = {}
@@ -2312,7 +2310,7 @@ def _add_wait_send_budget(
         for action_index in reversed(range(len(comm_actions[rank]))):
             action = comm_actions[rank][action_index]
             if action.computation_type not in wait_types:
-                next_node = action_nodes[(rank, action_index)]
+                next_node = (rank, action_index)
                 continue
             if action.microbatch_index is None:
                 raise AssertionError(f"Wait action {action} has no microbatch index")
@@ -2395,7 +2393,7 @@ def _add_wait_send_budget(
         pending_sends: dict[_SendKey, _Action] = {}
         for action_index, action in enumerate(comm_actions[rank]):
             if action.computation_type in send_types:
-                before_node = action_nodes[(rank, action_index)]
+                before_node = (rank, action_index)
                 while len(pending_sends) >= max_outstanding_sends:
                     non_stalling = []
                     may_stall = []
