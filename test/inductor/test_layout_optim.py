@@ -350,6 +350,130 @@ class TestLayoutOptim(TestCase):
         ref = model(x, targets)
         self.assertTrue(torch.allclose(ref, loss))
 
+    def test_conv2d_sandwich_flex_attention_no_spurious_channels_last(self):
+        from torch._inductor.utils import run_and_get_code
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        if GPU_TYPE != "cuda":
+            self.skipTest("CUDA flex_attention test")
+
+        class Model(nn.Module):
+            def __init__(self, d=192, nh=6):
+                super().__init__()
+                self.nh, self.hd = nh, d // nh
+                self.conv1 = nn.Conv2d(d, d, kernel_size=3, padding=1)
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.q_norm = nn.LayerNorm(self.hd)
+                self.k_norm = nn.LayerNorm(self.hd)
+                self.conv2 = nn.Conv2d(d, d, kernel_size=3, padding=1)
+
+            def forward(self, x, bm):
+                h = torch.nn.functional.silu(self.conv1(x))
+                b, d, ht, wt = h.shape
+                seq = h.permute(0, 2, 3, 1).reshape(b, ht * wt, d)
+                q = self.q_norm(
+                    self.q_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                )
+                k = self.k_norm(
+                    self.k_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                )
+                v = self.v_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                o = flex_attention(q, k, v, block_mask=bm)
+                out = o.transpose(1, 2).contiguous().view(b, ht, wt, d).permute(0, 3, 1, 2)
+                return self.conv2(out + h)
+
+        torch.manual_seed(0)
+        valid_len = torch.tensor([110, 203, 256, 256], device=GPU_TYPE, dtype=torch.int32)
+        bm = create_block_mask(
+            lambda b, h, qi, kvi: kvi < valid_len[b],
+            B=4,
+            H=6,
+            Q_LEN=256,
+            KV_LEN=256,
+            device=GPU_TYPE,
+        )
+        x = torch.randn(4, 192, 16, 16, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        ref_mod = Model().to(device=GPU_TYPE, dtype=torch.bfloat16)
+        opt_mod = copy.deepcopy(ref_mod)
+
+        y_ref = ref_mod(x, bm)
+        y_ref.float().pow(2).mean().backward()
+
+        with config.patch({"layout_optimization": True}):
+            torch._dynamo.reset()
+
+            def run_compiled():
+                y = torch.compile(opt_mod)(x, bm)
+                y.float().pow(2).mean().backward()
+                return y
+
+            y_opt, codes = run_and_get_code(run_compiled)
+
+        self.assertEqual(y_opt, y_ref, atol=2e-2, rtol=2e-2)
+        joined = "\n".join(codes)
+        # int32 BlockMask indices must never be transposed to channels_last (stride[-1]=6)
+        self.assertNotIn("((4, 6, 2, 2), (24, 1, 12, 6), torch.int32)", joined)
+        # Q/K/V/O and QK-Norm stats must never be converted to channels_last
+        self.assertNotIn("((4, 6, 256, 32), (49152, 1, 192, 6), torch.bfloat16)", joined)
+        self.assertNotIn("((4, 6, 256, 1), (1536, 1, 6, 6), torch.float32)", joined)
+        # Conv2d weights/activations must retain NHWC channels_last layout
+        self.assertIn("((4, 192, 16, 16), (49152, 1, 3072, 192), torch.bfloat16)", joined)
+
+    def test_conv2d_sandwich_sdpa_no_spurious_channels_last(self):
+        from torch._inductor.utils import run_and_get_code
+
+        if GPU_TYPE != "cuda":
+            self.skipTest("CUDA SDPA test")
+
+        class Model(nn.Module):
+            def __init__(self, d=192, nh=6):
+                super().__init__()
+                self.nh, self.hd = nh, d // nh
+                self.conv1 = nn.Conv2d(d, d, kernel_size=3, padding=1)
+                self.q_proj = nn.Linear(d, d, bias=False)
+                self.k_proj = nn.Linear(d, d, bias=False)
+                self.v_proj = nn.Linear(d, d, bias=False)
+                self.conv2 = nn.Conv2d(d, d, kernel_size=3, padding=1)
+
+            def forward(self, x):
+                h = torch.nn.functional.silu(self.conv1(x))
+                b, d, ht, wt = h.shape
+                seq = h.permute(0, 2, 3, 1).reshape(b, ht * wt, d)
+                q = self.q_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                k = self.k_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                v = self.v_proj(seq).view(b, ht * wt, self.nh, self.hd).transpose(1, 2)
+                o = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+                out = o.transpose(1, 2).contiguous().view(b, ht, wt, d).permute(0, 3, 1, 2)
+                return self.conv2(out)
+
+        torch.manual_seed(0)
+        x = torch.randn(4, 192, 16, 16, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref_mod = Model().to(device=GPU_TYPE, dtype=torch.bfloat16)
+        opt_mod = copy.deepcopy(ref_mod)
+
+        y_ref = ref_mod(x)
+        y_ref.float().pow(2).mean().backward()
+
+        with config.patch({"layout_optimization": True}):
+            torch._dynamo.reset()
+
+            def run_compiled():
+                y = torch.compile(opt_mod)(x)
+                y.float().pow(2).mean().backward()
+                return y
+
+            y_opt, codes = run_and_get_code(run_compiled)
+
+        self.assertEqual(y_opt, y_ref, atol=2e-2, rtol=2e-2)
+        joined = "\n".join(codes)
+        # Q/K/V/O must not be converted to channels_last
+        self.assertNotIn("((4, 6, 256, 32), (49152, 1, 192, 6), torch.bfloat16)", joined)
+        # Conv2d must keep NHWC layout
+        self.assertIn("((4, 192, 16, 16), (49152, 1, 3072, 192), torch.bfloat16)", joined)
+
 
 if __name__ == "__main__":
     if HAS_GPU:

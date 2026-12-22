@@ -377,6 +377,57 @@ def is_mkldnn_conv(node: Node) -> bool:
     return False
 
 
+@functools.cache
+def _get_attention_ops() -> tuple[Any, ...]:
+    ops: list[Any] = [
+        torch.ops.higher_order.flex_attention,
+        torch.ops.higher_order.flex_attention_backward,
+    ]
+    aten = torch.ops.aten
+    for name in (
+        "_scaled_dot_product_efficient_attention",
+        "_scaled_dot_product_efficient_attention_backward",
+        "_scaled_dot_product_flash_attention",
+        "_scaled_dot_product_flash_attention_backward",
+        "_scaled_dot_product_cudnn_attention",
+        "_scaled_dot_product_cudnn_attention_backward",
+        "_scaled_dot_product_flash_attention_for_cpu",
+        "_scaled_dot_product_flash_attention_for_cpu_backward",
+        "_scaled_dot_product_fused_attention_overrideable",
+        "_scaled_dot_product_fused_attention_overrideable_backward",
+        "_flash_attention_forward",
+        "_flash_attention_backward",
+        "_efficient_attention_forward",
+        "_efficient_attention_backward",
+        "_scaled_dot_product_attention_math_for_mps",
+    ):
+        op = getattr(aten, name, None)
+        if op is None:
+            continue
+        for overload in ("default", "quantized"):
+            ov = getattr(op, overload, None)
+            if ov is not None:
+                ops.append(ov)
+    return tuple(ops)
+
+
+@functools.cache
+def _get_nodes_cannot_propagate_channels_last() -> tuple[Any, ...]:
+    return (
+        torch.ops.aten.bmm.default,
+        *_get_attention_ops(),
+    )
+
+
+def _is_attention_output(n: Node, attention_ops: tuple[Any, ...]) -> bool:
+    return (
+        n.target is operator.getitem
+        and len(n.args) >= 1
+        and isinstance(n.args[0], Node)
+        and n.args[0].target in attention_ops
+    )
+
+
 def _realize_efficient_zerotensor_output(r: ir.IRNode, fx_node: object) -> ir.IRNode:
     if (
         isinstance(fx_node, torch.fx.Node)
@@ -1074,7 +1125,9 @@ class GraphLowering(torch.fx.Interpreter):
         can be saved.
         """
         last_conv = None
-        nodes_cannot_propagate = [torch.ops.aten.bmm.default]
+        attention_ops = _get_attention_ops()
+        nodes_cannot_propagate = _get_nodes_cannot_propagate_channels_last()
+        has_attention_op = False
         output_set = OrderedSet[Node]()
         for n in reversed(self.module.graph.nodes):  # type: ignore[arg-type, union-attr]
             if n.target is torch.ops.aten.convolution.default:
@@ -1082,7 +1135,12 @@ class GraphLowering(torch.fx.Interpreter):
                 if last_conv is None:
                     last_conv = n
                 continue
-            if n.target in nodes_cannot_propagate:
+            if n.target in attention_ops:
+                has_attention_op = True
+                continue
+            if n.target in nodes_cannot_propagate or _is_attention_output(
+                n, attention_ops
+            ):
                 continue
             if is_mkldnn_conv(n):
                 output_set.add(n)
@@ -1112,9 +1170,37 @@ class GraphLowering(torch.fx.Interpreter):
                 break
             if n in output_set:
                 for user in n.users:
-                    if user.target in nodes_cannot_propagate:
+                    if user.target in nodes_cannot_propagate or _is_attention_output(
+                        user, attention_ops
+                    ):
                         continue
                     output_set.add(user)
+
+        if has_attention_op:
+            # Exclude 4D tensors whose entire non-output consumer cone terminates
+            # in attention ops (e.g., Q/K/V projections, QK-Norm stats, and int32
+            # BlockMask indices). Attention kernels expect a contiguous last dim,
+            # so converting these to channels_last causes spurious copy round-trips.
+            attention_only_4d = OrderedSet[Node]()
+            for n in reversed(self.module.graph.nodes):  # type: ignore[arg-type, union-attr]
+                if n.target is torch.ops.aten.convolution.default or is_mkldnn_conv(n):
+                    continue
+                val = n.meta.get("val")
+                if not (isinstance(val, torch.Tensor) and val.ndim == 4):
+                    continue
+                has_attn_sink = False
+                all_attn_sink = True
+                for user in n.users:
+                    if user.op == "output":
+                        continue
+                    if user.target in attention_ops or user in attention_only_4d:
+                        has_attn_sink = True
+                    else:
+                        all_attn_sink = False
+                        break
+                if has_attn_sink and all_attn_sink:
+                    attention_only_4d.add(n)
+                    output_set.discard(n)
 
         return output_set
 
