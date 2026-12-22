@@ -377,6 +377,41 @@ def is_mkldnn_conv(node: Node) -> bool:
     return False
 
 
+def _get_conv_input_weight_vals(n: Node) -> tuple[Any, Any]:
+    if n.target is torch.ops.aten.convolution_backward.default:
+        return n.args[1].meta.get("val"), n.args[2].meta.get("val")  # type: ignore[union-attr]
+    return n.args[0].meta.get("val"), n.args[1].meta.get("val")  # type: ignore[union-attr]
+
+
+def _is_channels_last_eligible_aten_conv(n: Node) -> bool:
+    """Return True if an ATen conv node uses 4D channels_last lowering in Inductor."""
+    if n.target not in (
+        torch.ops.aten.convolution.default,
+        torch.ops.aten.convolution_backward.default,
+    ):
+        return False
+    inp_val, weight_val = _get_conv_input_weight_vals(n)
+    if not (isinstance(inp_val, torch.Tensor) and isinstance(weight_val, torch.Tensor)):
+        return False
+    # 2D convolutions (batched 4D or unbatched 3D input with 4D weight) use NHWC.
+    if weight_val.ndim == 4:
+        return True
+    # Preserve MKLDNN CPU/XPU convolution behavior (weight prepacking and 1D/3D MKLDNN convs).
+    if (
+        torch.backends.mkldnn.enabled  # pyrefly: ignore [unbound-name]
+        and torch.backends.mkldnn.is_available()  # pyrefly: ignore [unbound-name]
+        and inp_val.device.type in SUPPORTED_MKLDNN_DEVICES
+    ):
+        return True
+    # XPU promotes batched 1D forward convolution to 2D for channels_last (kernel/conv.py).
+    return (
+        n.target is torch.ops.aten.convolution.default
+        and inp_val.ndim == 3
+        and weight_val.ndim == 3
+        and inp_val.device.type == "xpu"
+    )
+
+
 def _realize_efficient_zerotensor_output(r: ir.IRNode, fx_node: object) -> ir.IRNode:
     if (
         isinstance(fx_node, torch.fx.Node)
@@ -863,11 +898,9 @@ class GraphLowering(torch.fx.Interpreter):
             return n.target is torch.ops.aten.convolution_backward.default
 
         def get_conv_input_weight_vals(n: Node) -> tuple[Any, Any]:
-            if is_conv_bwd(n):
-                return n.args[1].meta["val"], n.args[2].meta["val"]  # type: ignore[union-attr, operator]
-            return n.args[0].meta["val"], n.args[1].meta["val"]  # type: ignore[union-attr, operator]
+            return _get_conv_input_weight_vals(n)
 
-        conv_nodes = [
+        all_conv_nodes = [
             n
             for n in gm.graph.nodes
             if n.target
@@ -875,28 +908,36 @@ class GraphLowering(torch.fx.Interpreter):
                 torch.ops.aten.convolution.default,
                 torch.ops.aten.convolution_backward.default,
             )
+            or is_mkldnn_conv(n)
         ]
 
-        for n in gm.graph.nodes:
-            if is_mkldnn_conv(n):
-                conv_nodes.append(n)
+        if not all_conv_nodes:
+            return False
+
+        # For cpu/xpu backend and mkldnn enabled, preserve existing channels_last behavior
+        # (including mkldnn weight prepacking and 1D/3D mkldnn convolutions).
+        if (
+            torch.backends.mkldnn.enabled  # pyrefly: ignore [unbound-name]
+            and torch.backends.mkldnn.is_available()  # pyrefly: ignore [unbound-name]
+            and all(
+                isinstance(val, torch.Tensor)
+                and val.device.type in SUPPORTED_MKLDNN_DEVICES
+                for n in all_conv_nodes
+                for val in get_conv_input_weight_vals(n)
+            )
+        ):
+            return True
+
+        conv_nodes = [
+            n
+            for n in all_conv_nodes
+            if is_mkldnn_conv(n) or _is_channels_last_eligible_aten_conv(n)
+        ]
 
         nconv = len(conv_nodes)
 
         if nconv == 0:
             return False
-
-        # For cpu backend and mkldnn enabled, we always use channels_last for better performance.
-        if (
-            torch.backends.mkldnn.enabled  # pyrefly: ignore [unbound-name]
-            and torch.backends.mkldnn.is_available()  # pyrefly: ignore [unbound-name]
-            and all(
-                val.device.type in SUPPORTED_MKLDNN_DEVICES
-                for n in conv_nodes
-                for val in get_conv_input_weight_vals(n)
-            )
-        ):
-            return True
 
         # Following models are skipped due to this:
         # jx_nest_base
@@ -1077,7 +1118,10 @@ class GraphLowering(torch.fx.Interpreter):
         nodes_cannot_propagate = [torch.ops.aten.bmm.default]
         output_set = OrderedSet[Node]()
         for n in reversed(self.module.graph.nodes):  # type: ignore[arg-type, union-attr]
-            if n.target is torch.ops.aten.convolution.default:
+            if (
+                n.target is torch.ops.aten.convolution.default
+                and _is_channels_last_eligible_aten_conv(n)
+            ):
                 output_set.add(n)
                 if last_conv is None:
                     last_conv = n

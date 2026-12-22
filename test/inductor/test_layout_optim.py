@@ -351,6 +351,166 @@ class TestLayoutOptim(TestCase):
         self.assertTrue(torch.allclose(ref, loss))
 
 
+
+    def test_conv1d_with_sdpa_disables_channels_last_on_cuda(self):
+        from torch._inductor.utils import run_and_get_code
+
+        if GPU_TYPE != "cuda":
+            self.skipTest("CUDA Conv1d + SDPA test")
+
+        class Model(nn.Module):
+            def __init__(self, d=192, nh=6):
+                super().__init__()
+                self.nh, self.hd = nh, d // nh
+                self.qkv = nn.Linear(d, 3 * d, bias=False)
+                self.conv = nn.Conv1d(d, d, kernel_size=3, padding=1, groups=d)
+
+            def forward(self, x):
+                b, t, d = x.shape
+                qkv = self.qkv(x).view(b, t, 3, self.nh, self.hd)
+                q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
+                o = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+                return self.conv(
+                    o.transpose(1, 2).contiguous().view(b, t, d).transpose(1, 2)
+                )
+
+        torch.manual_seed(0)
+        x = torch.randn(4, 256, 192, device=GPU_TYPE, dtype=torch.bfloat16)
+        ref_mod = Model().to(device=GPU_TYPE, dtype=torch.bfloat16)
+        opt_mod = copy.deepcopy(ref_mod)
+
+        y_ref = ref_mod(x)
+        y_ref.float().pow(2).mean().backward()
+
+        with config.patch(
+            {"layout_optimization": True, "force_layout_optimization": False}
+        ):
+            torch._dynamo.reset()
+
+            def run_compiled():
+                y = torch.compile(opt_mod)(x)
+                y.float().pow(2).mean().backward()
+                return y
+
+            y_opt, codes = run_and_get_code(run_compiled)
+
+        self.assertEqual(y_opt, y_ref, atol=2e-2, rtol=2e-2)
+        joined = "\n".join(codes)
+        self.assertNotIn("((4, 6, 256, 32), (49152, 1, 192, 6), torch.bfloat16)", joined)
+
+
+class TestDecideLayoutOpt(TestCase):
+    def test_decide_layout_opt_conv_rank_eligibility(self):
+        from torch._inductor.graph import GraphLowering
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        def make_conv_gm(inp_shape, weight_shape, dev, backward=False):
+            gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+            with FakeTensorMode():
+                x = torch.empty(inp_shape, device=dev, dtype=torch.bfloat16)
+                w = torch.empty(weight_shape, device=dev, dtype=torch.bfloat16)
+                spatial = len(weight_shape) - 2
+                stride = [1] * spatial
+                pad = [0] * spatial
+                dil = [1] * spatial
+                out_pad = [0] * spatial
+                if backward:
+                    go = torch.empty(inp_shape, device=dev, dtype=torch.bfloat16)
+                    n_go = gm.graph.placeholder("go")
+                    n_go.meta["val"] = go
+                    n_x = gm.graph.placeholder("x")
+                    n_x.meta["val"] = x
+                    n_w = gm.graph.placeholder("w")
+                    n_w.meta["val"] = w
+                    conv = gm.graph.call_function(
+                        torch.ops.aten.convolution_backward.default,
+                        (
+                            n_go,
+                            n_x,
+                            n_w,
+                            None,
+                            stride,
+                            pad,
+                            dil,
+                            False,
+                            out_pad,
+                            1,
+                            [True, True, False],
+                        ),
+                    )
+                else:
+                    n_x = gm.graph.placeholder("x")
+                    n_x.meta["val"] = x
+                    n_w = gm.graph.placeholder("w")
+                    n_w.meta["val"] = w
+                    conv = gm.graph.call_function(
+                        torch.ops.aten.convolution.default,
+                        (n_x, n_w, None, stride, pad, dil, False, out_pad, 1),
+                    )
+                gm.graph.output(conv)
+            gm.recompile()
+            return gm
+
+        with config.patch(
+            {"layout_optimization": True, "force_layout_optimization": False}
+        ):
+            # Pure CUDA Conv1d and Conv3d (fwd/bwd) do not use 4D channels_last
+            self.assertFalse(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((2, 128, 64), (128, 128, 3), "cuda"),
+                    is_inference=False,
+                )
+            )
+            self.assertFalse(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((2, 128, 64), (128, 128, 3), "cuda", backward=True),
+                    is_inference=False,
+                )
+            )
+            self.assertFalse(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((2, 128, 4, 8, 8), (128, 128, 3, 3, 3), "cuda"),
+                    is_inference=False,
+                )
+            )
+            # CUDA Conv2d (batched 4D and unbatched 3D input with 4D weight) stays enabled
+            self.assertTrue(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((2, 128, 8, 8), (128, 128, 3, 3), "cuda"),
+                    is_inference=False,
+                )
+            )
+            self.assertTrue(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((128, 8, 8), (128, 128, 3, 3), "cuda"),
+                    is_inference=False,
+                )
+            )
+            self.assertTrue(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm(
+                        (2, 128, 8, 8), (128, 128, 3, 3), "cuda", backward=True
+                    ),
+                    is_inference=False,
+                )
+            )
+            # XPU promotes batched Conv1d to Conv2d (kernel/conv.py) so stays enabled
+            self.assertTrue(
+                GraphLowering.decide_layout_opt(
+                    make_conv_gm((2, 128, 64), (128, 128, 3), "xpu"),
+                    is_inference=False,
+                )
+            )
+            # CPU MKLDNN Conv1d preserves existing behavior
+            if torch.backends.mkldnn.enabled and torch.backends.mkldnn.is_available():
+                self.assertTrue(
+                    GraphLowering.decide_layout_opt(
+                        make_conv_gm((2, 128, 64), (128, 128, 3), "cpu"),
+                        is_inference=False,
+                    )
+                )
+
+
 if __name__ == "__main__":
     if HAS_GPU:
         run_tests()
